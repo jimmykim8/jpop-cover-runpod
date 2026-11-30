@@ -20,21 +20,43 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy self-contained VOICEVOX Engine (includes Japanese singing teacher & frame_decode voices)
 COPY --from=vv /opt/voicevox_engine /opt/voicevox_engine
 
-# Install complete, audited Python audio/ML packages while preserving CUDA 12.4 torch==2.6.0
-RUN pip install --no-cache-dir \
-    torchaudio==2.6.0 \
-    runpod requests numpy==1.26.4 scipy==1.13.1 soundfile==0.12.1 librosa==0.10.2 \
-    "huggingface-hub>=0.28.1" transformers==4.46.3 accelerate \
-    audio-separator onnxruntime \
-    mido click praat-parselmouth==0.4.3 tqdm lightning torchmetrics h5py \
-    matplotlib descript-audio-codec==1.0.0 \
-    munch==4.0.0 einops==0.8.0 pydub==0.25.1 pyyaml python-dotenv \
-    && python -c "import torch; print('Torch:', torch.__version__, 'CUDA:', torch.version.cuda); assert torch.version.cuda is not None"
+# Install Python audio/ML packages in ~15s via uv while preserving CUDA 12.4 torch==2.6.0
+RUN pip install --no-cache-dir uv && \
+    uv pip install --system --no-cache \
+        torchaudio==2.6.0 \
+        runpod requests numpy==1.26.4 scipy==1.13.1 soundfile==0.12.1 librosa==0.10.2 \
+        "huggingface-hub>=0.28.1" transformers==4.46.3 accelerate \
+        audio-separator==0.30.2 onnxruntime \
+        mido click praat-parselmouth==0.4.3 tqdm h5py matplotlib \
+        munch==4.0.0 einops==0.8.0 pydub==0.25.1 pyyaml python-dotenv && \
+    uv pip install --system --no-cache --no-deps descript-audio-codec==1.0.0 && \
+    python - <<'PY'
+import pathlib, site
+for sp in site.getsitepackages():
+    dac_init = pathlib.Path(sp) / "dac" / "__init__.py"
+    if dac_init.exists():
+        dac_init.write_text("__version__ = '1.0.0'\nfrom . import nn\n", encoding="utf-8")
+    nn_init = pathlib.Path(sp) / "dac" / "nn" / "__init__.py"
+    if nn_init.exists():
+        nn_init.write_text("from . import layers, quantize\n", encoding="utf-8")
+from dac.nn.quantize import VectorQuantize
+import torch
+print("Torch:", torch.__version__, "CUDA:", torch.version.cuda, "DAC VectorQuantize OK")
+assert torch.version.cuda is not None
+PY
 
-# 1. Clone OpenVPI SOME, bake official Singing-to-MIDI checkpoint & smoke-test MIDI extraction
+# 1. Clone OpenVPI SOME, strip training-only lightning imports, bake checkpoint & smoke-test MIDI extraction
 RUN git clone --depth 1 https://github.com/openvpi/SOME.git /app/SOME && \
     python - <<'PY'
 import json, math, pathlib, subprocess, urllib.request, wave, struct, zipfile
+
+# Strip unused training-only lightning imports from SOME utils
+u_init = pathlib.Path("/app/SOME/utils/__init__.py")
+u_init.write_text(u_init.read_text(encoding="utf-8").replace("from utils.training_utils import get_latest_checkpoint_path", ""), encoding="utf-8")
+c_util = pathlib.Path("/app/SOME/utils/config_utils.py")
+c_txt = c_util.read_text(encoding="utf-8").replace("import lightning.pytorch.utilities", "").replace("@lightning.pytorch.utilities.rank_zero_only", "")
+c_util.write_text(c_txt, encoding="utf-8")
+
 wdir = pathlib.Path("/models/some")
 wdir.mkdir(parents=True, exist_ok=True)
 req = urllib.request.Request("https://api.github.com/repos/openvpi/SOME/releases", headers={"User-Agent": "jpop-cover-runpod"})
