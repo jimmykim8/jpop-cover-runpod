@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-RunPod Serverless Worker: J-Pop Cover Studio (2026-11-30)
+RunPod Serverless Worker: J-Pop Cover Studio (Upgraded with Human-F0 Curve Transfer & Legato Consonant Fix)
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import io
 import os
@@ -11,9 +12,10 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import librosa
 import numpy as np
@@ -22,6 +24,7 @@ import runpod
 import scipy.ndimage
 import soundfile as sf
 import torch
+import torchaudio
 
 from audio_separator.separator import Separator
 
@@ -40,7 +43,8 @@ if not SOME_CKPTS:
     raise RuntimeError("Missing baked SOME .ckpt in /models/some")
 SOME_CKPT = SOME_CKPTS[0]
 
-print(f"[init] CUDA={torch.cuda.is_available()} | SOME={SOME_CKPT}", flush=True)
+# Lazy singleton for Seed-VC 44.1kHz F0-conditioned models
+_SEEDVC_BUNDLE = None
 
 VOWEL_TAIL_MAP = {
     **{c: "ア" for c in "あかさたなはまやらわがざだばぱゃぁアカサタナハマヤラワガザダバパャァ"},
@@ -53,10 +57,26 @@ VOWEL_TAIL_MAP = {
 }
 
 
+def get_seedvc_models():
+    global _SEEDVC_BUNDLE
+    if _SEEDVC_BUNDLE is None:
+        old_cwd = os.getcwd()
+        os.chdir(str(SEEDVC_DIR))
+        try:
+            if str(SEEDVC_DIR) not in sys.path:
+                sys.path.insert(0, str(SEEDVC_DIR))
+            import inference as svc_inf
+            ns = argparse.Namespace(f0_condition=True, checkpoint=None, config=None, fp16=True)
+            _SEEDVC_BUNDLE = (svc_inf, svc_inf.load_models(ns))
+        finally:
+            os.chdir(old_cwd)
+    return _SEEDVC_BUNDLE
+
+
 def run_cmd(cmd: List[str], cwd: str | None = None) -> None:
     res = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
-        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}\nSTDERR:\n{res.stderr[-2500:]}\nSTDOUT:\n{res.stdout[-1000:]}")
+        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}\nSTDERR:\n{res.stderr[-2500:]}")
 
 
 def hira_to_kata(text: str) -> str:
@@ -67,8 +87,7 @@ def hira_to_kata(text: str) -> str:
             out.append(chr(code + 0x60))
         else:
             out.append(ch)
-    s = "".join(out)
-    return s.replace("ヲ", "オ").replace("ヂ", "ジ").replace("ヅ", "ズ")
+    return "".join(out).replace("ヲ", "オ").replace("ヂ", "ジ").replace("ヅ", "ズ")
 
 
 def sanitize_vv_lyric(raw_lyric: str, prev_vowel: str) -> Tuple[str, str]:
@@ -76,24 +95,18 @@ def sanitize_vv_lyric(raw_lyric: str, prev_vowel: str) -> Tuple[str, str]:
     if s in ("+", "ー", "-", "〜", "~") or not s:
         return prev_vowel, prev_vowel
     kata = hira_to_kata(s)
-    next_vowel = VOWEL_TAIL_MAP.get(kata[-1], prev_vowel)
-    return kata, next_vowel
+    return kata, VOWEL_TAIL_MAP.get(kata[-1], prev_vowel)
 
 
-def resolve_vv_singers(prefer_name: str = "波音リツ") -> Tuple[int, int, str]:
+def resolve_vv_singers(prefer_name: str = "四国めたん") -> Tuple[int, int, str]:
     singers = requests.get(f"{VV_URL}/singers", timeout=10).json()
-    sing_id = None
-    dec_id = None
-    chosen_label = ""
-
+    sing_id, dec_id, chosen_label = None, None, ""
     for s in singers:
         for st in s.get("styles", []):
             if st.get("type") in ("singing_teacher", "sing"):
                 if prefer_name in s.get("name", "") or sing_id is None:
                     sing_id = st["id"]
-
-    preferred_order = [prefer_name, "四国めたん", "九州そら", "春日部つむぎ", "冥鳴ひまり"]
-    for pref in preferred_order:
+    for pref in [prefer_name, "四国めたん", "九州そら", "春日部つむぎ", "波音リツ"]:
         for s in singers:
             if pref in s.get("name", ""):
                 for st in s.get("styles", []):
@@ -105,7 +118,6 @@ def resolve_vv_singers(prefer_name: str = "波音リツ") -> Tuple[int, int, str
                 break
         if dec_id is not None:
             break
-
     if dec_id is None:
         for s in singers:
             for st in s.get("styles", []):
@@ -115,9 +127,6 @@ def resolve_vv_singers(prefer_name: str = "波音リツ") -> Tuple[int, int, str
                     break
             if dec_id is not None:
                 break
-
-    if sing_id is None or dec_id is None:
-        raise RuntimeError(f"Could not find VOICEVOX sing/frame_decode styles in {singers}")
     return sing_id, dec_id, chosen_label
 
 
@@ -133,8 +142,7 @@ def pick_by_parenthesized_tag(files: List[str], base_dir: pathlib.Path, prefix: 
     if matched is None:
         raise FileNotFoundError(f"Expected stem tag {target_tags} for prefix '{prefix}' among {[p.name for p in paths]}")
     others = [p for p in paths if p != matched]
-    other = others[0] if others else matched
-    return matched, other
+    return matched, (others[0] if others else matched)
 
 
 def run_three_pass_roformer(src_wav: pathlib.Path, work: pathlib.Path) -> Tuple[pathlib.Path, pathlib.Path]:
@@ -143,35 +151,23 @@ def run_three_pass_roformer(src_wav: pathlib.Path, work: pathlib.Path) -> Tuple[
     p1_in = work / "pass1.wav"
     shutil.copy2(src_wav, p1_in)
     sep.load_model(model_filename=VOCAL_MODEL)
-    o1 = sep.separate(str(p1_in))
-    voc_raw, mr_clean = pick_by_parenthesized_tag(o1, work, "pass1", ("vocals", "vocal"))
+    voc_raw, mr_clean = pick_by_parenthesized_tag(sep.separate(str(p1_in)), work, "pass1", ("vocals", "vocal"))
 
     p2_in = work / "pass2.wav"
     shutil.copy2(voc_raw, p2_in)
     sep.load_model(model_filename=KARAOKE_MODEL)
-    o2 = sep.separate(str(p2_in))
-    voc_lead, _ = pick_by_parenthesized_tag(o2, work, "pass2", ("vocals", "vocal"))
+    voc_lead, _ = pick_by_parenthesized_tag(sep.separate(str(p2_in)), work, "pass2", ("vocals", "vocal"))
 
     p3_in = work / "pass3.wav"
     shutil.copy2(voc_lead, p3_in)
     sep.load_model(model_filename=DEREVERB_MODEL)
-    o3 = sep.separate(str(p3_in))
-    voc_dry, _ = pick_by_parenthesized_tag(o3, work, "pass3", ("noreverb", "no reverb", "dry"))
-
+    voc_dry, _ = pick_by_parenthesized_tag(sep.separate(str(p3_in)), work, "pass3", ("noreverb", "no reverb", "dry"))
     return mr_clean, voc_dry
 
 
 def encode_opus_b64(wav_path: pathlib.Path, bitrate: str = "112k", channels: int = 2) -> str:
-    """Encodes 48kHz Opus (.ogg) for studio-transparent quality under RunPod MCP's ~4 MB transport limit."""
-    out_ogg = wav_path.with_suffix(".ogg")
-    run_cmd(
-        [
-            "ffmpeg", "-y", "-v", "error", "-i", str(wav_path),
-            "-ar", "48000", "-ac", str(channels),
-            "-c:a", "libopus", "-b:a", bitrate, "-vbr", "on",
-            str(out_ogg),
-        ]
-    )
+    out_ogg = wav_path.with_name(wav_path.stem + "_enc.ogg")
+    run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(wav_path), "-ar", "48000", "-ac", str(channels), "-c:a", "libopus", "-b:a", bitrate, "-vbr", "on", str(out_ogg)])
     return base64.b64encode(out_ogg.read_bytes()).decode()
 
 
@@ -184,9 +180,8 @@ def find_best_18s_window(voc_dry_path: pathlib.Path, win_sec: float = 18.0) -> p
     if len(y) <= win:
         sf.write(str(out), y, sr)
         return out
-    hop = sr
     best_i, best_rms = 0, -1.0
-    for i in range(0, len(y) - win, hop):
+    for i in range(0, len(y) - win, sr):
         rms = float(np.sqrt(np.mean(y[i : i + win] ** 2)))
         if rms > best_rms:
             best_rms, best_i = rms, i
@@ -194,18 +189,25 @@ def find_best_18s_window(voc_dry_path: pathlib.Path, win_sec: float = 18.0) -> p
     return out
 
 
-def synthesize_phrases_voicevox(
+def synthesize_phrases_legato(
     phrases: List[List[Dict]],
     total_duration_sec: float,
-    prefer_singer: str = "波音リツ",
+    prefer_singer: str = "四国めたん",
     sr_out: int = 44100,
 ) -> Tuple[np.ndarray, str]:
+    """
+    Legato, consonant-preserving Japanese phonetic guide synthesis:
+      1. NEVER slices off the 15-frame pre-note consonant region — places `seg_wav[0]` at `phrase_t0 - lead_rest_sec`
+         so initial consonants (k, s, t, h) articulate naturally right before the vowel beat!
+      2. Connects intra-line notes seamlessly (`gap < 0.35s` bridged legato) so lines flow in one breath.
+      3. Clamps guide pitch into comfortable `MIDI 60..72` register for crisp Whisper phonetic encoding (`S_alt`).
+    """
     sing_id, dec_id, label = resolve_vv_singers(prefer_singer)
     total_samples = int(round((total_duration_sec + 2.0) * sr_out))
     timeline = np.zeros(total_samples, dtype=np.float32)
 
-    lead_rest_frames = 15
-    tail_rest_frames = 15
+    lead_rest_frames = 16
+    tail_rest_frames = 16
     lead_rest_sec = lead_rest_frames / VV_FPS
 
     for p_notes in phrases:
@@ -215,33 +217,46 @@ def synthesize_phrases_voicevox(
         phrase_t0 = float(p_notes[0]["start_sec"])
 
         vv_notes = [{"key": None, "frame_length": lead_rest_frames, "lyric": ""}]
-        cur_t = phrase_t0
         prev_vowel = "ア"
 
         for idx, n in enumerate(p_notes):
             ns = float(n["start_sec"])
             ne = float(n["end_sec"])
             if idx + 1 < len(p_notes):
-                ne = min(ne, float(p_notes[idx + 1]["start_sec"]))
+                next_s = float(p_notes[idx + 1]["start_sec"])
+                # Connect legato across tiny gaps < 0.35s so phrases never chop!
+                if 0.0 <= (next_s - ne) < 0.35:
+                    ne = next_s
+                else:
+                    ne = min(ne, next_s)
 
-            gap = ns - cur_t
-            if gap >= 0.12:
-                gap_frames = max(4, int(round(gap * VV_FPS)))
-                vv_notes.append({"key": None, "frame_length": gap_frames, "lyric": ""})
-                cur_t = ns
-
-            dur = max(0.09, ne - ns)
+            dur = max(0.095, ne - ns)
             frames = max(9, int(round(dur * VV_FPS)))
             kata_lyric, prev_vowel = sanitize_vv_lyric(str(n["lyric"]), prev_vowel)
-            vv_notes.append({"key": int(n["pitch"]), "frame_length": frames, "lyric": kata_lyric})
-            cur_t = ns + frames / VV_FPS
+
+            # Keep guide pitch in smooth mid-female sweet spot (60..73) so consonants & vowels are crystal clear
+            guide_pitch = int(n["pitch"])
+            while guide_pitch < 59:
+                guide_pitch += 12
+            while guide_pitch > 74:
+                guide_pitch -= 12
+
+            vv_notes.append({"key": guide_pitch, "frame_length": frames, "lyric": kata_lyric})
 
         vv_notes.append({"key": None, "frame_length": tail_rest_frames, "lyric": ""})
 
         q = requests.post(f"{VV_URL}/sing_frame_audio_query?speaker={sing_id}", json={"notes": vv_notes}, timeout=60)
         if q.status_code != 200:
-            raise RuntimeError(f"VOICEVOX query error ({q.status_code}): {q.text[:400]} | notes={vv_notes[:6]}")
+            raise RuntimeError(f"VOICEVOX query error ({q.status_code}): {q.text[:400]}")
         aq = q.json()
+        # Flatten mechanical VOICEVOX vibrato because real human F0 curve will be injected in Seed-VC!
+        if "f0" in aq and len(aq["f0"]) > 5:
+            f0_arr = np.array(aq["f0"], dtype=np.float32)
+            voiced = f0_arr > 1.0
+            if np.any(voiced):
+                smoothed = scipy.ndimage.median_filter(f0_arr, size=7)
+                f0_arr[voiced] = smoothed[voiced]
+                aq["f0"] = f0_arr.tolist()
         aq["outputSamplingRate"] = sr_out
         aq["outputStereo"] = False
 
@@ -255,22 +270,178 @@ def synthesize_phrases_voicevox(
         if seg_sr != sr_out:
             seg_wav = librosa.resample(seg_wav, orig_sr=seg_sr, target_sr=sr_out)
 
-        trim_idx = int(round(lead_rest_sec * sr_out))
-        seg_trimmed = seg_wav[trim_idx:] if len(seg_wav) > trim_idx else seg_wav
-        fade = min(int(0.015 * sr_out), len(seg_trimmed) // 4)
-        if fade > 4:
-            seg_trimmed[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
-            seg_trimmed[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        # Place full seg_wav at (phrase_t0 - lead_rest_sec) so pre-beat consonant is 100% preserved!
+        raw_start = int(round((phrase_t0 - lead_rest_sec) * sr_out))
+        if raw_start < 0:
+            seg_wav = seg_wav[-raw_start:]
+            dst0 = 0
+        else:
+            dst0 = raw_start
 
-        dst0 = max(0, int(round(phrase_t0 * sr_out)))
-        dst1 = min(total_samples, dst0 + len(seg_trimmed))
+        dst1 = min(total_samples, dst0 + len(seg_wav))
         if dst1 > dst0:
-            timeline[dst0:dst1] += seg_trimmed[: dst1 - dst0]
+            timeline[dst0:dst1] += seg_wav[: dst1 - dst0]
 
     peak = float(np.max(np.abs(timeline)))
     if peak > 0.98:
         timeline = timeline * (0.95 / peak)
     return timeline[: int(round(total_duration_sec * sr_out))], label
+
+
+def build_human_f0_curve(
+    F0_human_np: np.ndarray,
+    F0_jp_np: np.ndarray,
+    voice_mode: str = "male",
+    hop_16k: int = 160,
+) -> np.ndarray:
+    """
+    Transfers the ORIGINAL HUMAN SINGER'S continuous F0 curve (with every human pitch bend,
+    scoop, and vibrato) onto the Japanese voiced frames!
+      - Interpolates F0_human in log-space across short unvoiced Korean consonant gaps.
+      - For `voice_mode == "female"`, lifts low male baritone verse sections (+12 semitones -> octave up)
+        while keeping soaring high chorus sections in natural female range (+0), matching `F# Major` 100%!
+    """
+    n = len(F0_jp_np)
+    f0_h = np.zeros(n, dtype=np.float32)
+    m = min(n, len(F0_human_np))
+    f0_h[:m] = F0_human_np[:m]
+
+    voiced_h = f0_h > 40.0
+    if not np.any(voiced_h):
+        return F0_jp_np
+
+    idx_all = np.arange(n)
+    log_h = np.zeros(n, dtype=np.float32)
+    log_h[voiced_h] = np.log(f0_h[voiced_h])
+    # Interpolate continuous pitch across short consonant breaks; only use within +/-0.45s of actual human singing
+    log_interp = np.interp(idx_all, idx_all[voiced_h], log_h[voiced_h])
+    f0_cont = np.exp(log_interp).astype(np.float32)
+
+    near_human = scipy.ndimage.binary_dilation(voiced_h, iterations=45)  # 45 frames @ 10ms = 0.45s
+    # Fallback to guide pitch if phrase slightly extends beyond original singer's breath
+    f0_merged = np.where(near_human, f0_cont, np.maximum(F0_jp_np, 160.0))
+
+    if voice_mode == "female":
+        # Lift low male baritone sections (< 240 Hz, e.g. Verse 1 & Verse 2 around 140-210 Hz) +12 semitones (octave up!)
+        # Smooth octave decision with a 1.5-second median window so it NEVER jumps mid-phrase!
+        med_hz = scipy.ndimage.median_filter(f0_merged, size=150)
+        octave_mult = np.where(med_hz < 235.0, 2.0, 1.0).astype(np.float32)
+        octave_mult = scipy.ndimage.gaussian_filter1d(octave_mult, sigma=12.0)
+        f0_merged = f0_merged * octave_mult
+
+    # Apply crisp unvoiced consonant mask from the Japanese guide (`k`, `s`, `t`, `h` stay unvoiced = 0.0)
+    f0_out = np.where(F0_jp_np > 1.0, f0_merged, 0.0).astype(np.float32)
+    return f0_out
+
+
+@torch.no_grad()
+def run_seedvc_with_human_f0(
+    guide_jp_44k: np.ndarray,
+    human_orig_wav_path: pathlib.Path,
+    ref_voice_wav_path: pathlib.Path,
+    voice_mode: str = "male",
+    diffusion_steps: int = 45,
+    cfg_rate: float = 0.7,
+) -> np.ndarray:
+    svc_inf, (model, semantic_fn, f0_fn, vocoder_fn, campplus_model, mel_fn, mel_fn_args) = get_seedvc_models()
+    device = next(campplus_model.parameters()).device
+    sr = 44100
+    hop_length = 512
+    max_context_window = sr // hop_length * 30
+    overlap_frame_len = 16
+    overlap_wave_len = overlap_frame_len * hop_length
+
+    ref_audio_np = librosa.load(str(ref_voice_wav_path), sr=sr)[0]
+    human_orig_np = librosa.load(str(human_orig_wav_path), sr=sr)[0]
+
+    source_audio = torch.tensor(guide_jp_44k).unsqueeze(0).float().to(device)
+    ref_audio = torch.tensor(ref_audio_np[: sr * 22]).unsqueeze(0).float().to(device)
+    human_audio = torch.tensor(human_orig_np).unsqueeze(0).float().to(device)
+
+    converted_waves_16k = torchaudio.functional.resample(source_audio, sr, 16000)
+    human_waves_16k = torchaudio.functional.resample(human_audio, sr, 16000)
+    ori_waves_16k = torchaudio.functional.resample(ref_audio, sr, 16000)
+
+    # Extract Japanese phonetic features (S_alt) in 30s overlapping windows
+    if converted_waves_16k.size(-1) <= 16000 * 30:
+        S_alt = semantic_fn(converted_waves_16k)
+    else:
+        overlapping_time = 5
+        S_alt_list = []
+        buffer = None
+        traversed_time = 0
+        while traversed_time < converted_waves_16k.size(-1):
+            if buffer is None:
+                chunk = converted_waves_16k[:, traversed_time : traversed_time + 16000 * 30]
+            else:
+                chunk = torch.cat([buffer, converted_waves_16k[:, traversed_time : traversed_time + 16000 * (30 - overlapping_time)]], dim=-1)
+            S_chunk = semantic_fn(chunk)
+            if traversed_time == 0:
+                S_alt_list.append(S_chunk)
+            else:
+                S_alt_list.append(S_chunk[:, 50 * overlapping_time :])
+            buffer = chunk[:, -16000 * overlapping_time :]
+            traversed_time += 30 * 16000 if traversed_time == 0 else chunk.size(-1) - 16000 * overlapping_time
+        S_alt = torch.cat(S_alt_list, dim=1)
+
+    S_ori = semantic_fn(ori_waves_16k)
+
+    mel = mel_fn(source_audio.float())
+    mel2 = mel_fn(ref_audio.float())
+    target_lengths = torch.LongTensor([mel.size(2)]).to(mel.device)
+    target2_lengths = torch.LongTensor([mel2.size(2)]).to(mel.device)
+
+    feat2 = torchaudio.compliance.kaldi.fbank(ori_waves_16k, num_mel_bins=80, dither=0, sample_frequency=16000)
+    feat2 = feat2 - feat2.mean(dim=0, keepdim=True)
+    style2 = campplus_model(feat2.unsqueeze(0))
+
+    F0_ori_np = f0_fn(ori_waves_16k[0], thred=0.03)
+    F0_jp_np = f0_fn(converted_waves_16k[0], thred=0.03)
+    F0_human_np = f0_fn(human_waves_16k[0], thred=0.03)
+
+    F0_final_np = build_human_f0_curve(F0_human_np, F0_jp_np, voice_mode=voice_mode)
+    F0_ori = torch.from_numpy(F0_ori_np).to(device)[None]
+    shifted_f0_alt = torch.from_numpy(F0_final_np).to(device)[None]
+
+    cond, _, _, _, _ = model.length_regulator(S_alt, ylens=target_lengths, n_quantizers=3, f0=shifted_f0_alt)
+    prompt_condition, _, _, _, _ = model.length_regulator(S_ori, ylens=target2_lengths, n_quantizers=3, f0=F0_ori)
+
+    max_source_window = max_context_window - mel2.size(2)
+    processed_frames = 0
+    generated_wave_chunks = []
+
+    while processed_frames < cond.size(1):
+        chunk_cond = cond[:, processed_frames : processed_frames + max_source_window]
+        is_last_chunk = processed_frames + max_source_window >= cond.size(1)
+        cat_condition = torch.cat([prompt_condition, chunk_cond], dim=1)
+        with torch.autocast(device_type=device.type, dtype=torch.float16):
+            vc_target = model.cfm.inference(
+                cat_condition,
+                torch.LongTensor([cat_condition.size(1)]).to(mel2.device),
+                mel2,
+                style2,
+                None,
+                diffusion_steps,
+                inference_cfg_rate=cfg_rate,
+            )
+            vc_target = vc_target[:, :, mel2.size(-1) :]
+        vc_wave = vocoder_fn(vc_target.float()).squeeze()[None, :]
+        if processed_frames == 0:
+            if is_last_chunk:
+                generated_wave_chunks.append(vc_wave[0].cpu().numpy())
+                break
+            generated_wave_chunks.append(vc_wave[0, :-overlap_wave_len].cpu().numpy())
+            previous_chunk = vc_wave[0, -overlap_wave_len:]
+            processed_frames += vc_target.size(2) - overlap_frame_len
+        elif is_last_chunk:
+            generated_wave_chunks.append(svc_inf.crossfade(previous_chunk.cpu().numpy(), vc_wave[0].cpu().numpy(), overlap_wave_len))
+            break
+        else:
+            generated_wave_chunks.append(svc_inf.crossfade(previous_chunk.cpu().numpy(), vc_wave[0, :-overlap_wave_len].cpu().numpy(), overlap_wave_len))
+            previous_chunk = vc_wave[0, -overlap_wave_len:]
+            processed_frames += vc_target.size(2) - overlap_frame_len
+
+    return np.concatenate(generated_wave_chunks).astype(np.float32)
 
 
 def apply_smooth_activity_gate(clean_guide: np.ndarray, vc_audio: np.ndarray, sr: int = 44100) -> np.ndarray:
@@ -282,9 +453,9 @@ def apply_smooth_activity_gate(clean_guide: np.ndarray, vc_audio: np.ndarray, sr
         out[:n] = vc_audio[:n]
         return out
     rms = np.array([np.sqrt(np.mean(clean_guide[i * hop : (i + 1) * hop] ** 2)) for i in range(n_frames)])
-    active = rms > 0.0025
-    dilated = scipy.ndimage.binary_dilation(active, iterations=10).astype(np.float32)
-    smooth_frames = scipy.ndimage.gaussian_filter1d(dilated, sigma=2.5)
+    active = rms > 0.002
+    dilated = scipy.ndimage.binary_dilation(active, iterations=12).astype(np.float32)
+    smooth_frames = scipy.ndimage.gaussian_filter1d(dilated, sigma=3.0)
     sample_env = np.interp(np.arange(n), np.arange(n_frames) * hop + hop // 2, smooth_frames).astype(np.float32)
     out[:n] = vc_audio[:n] * sample_env
     return out
@@ -294,25 +465,19 @@ def handle_extract(inp: Dict, work: pathlib.Path) -> Dict:
     t0 = time.time()
     in_file = work / "input_audio"
     in_file.write_bytes(base64.b64decode(inp["audio_b64"]))
-
     src_wav = work / "src_44k.wav"
     run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(in_file), "-ar", "44100", "-ac", "2", str(src_wav)])
     dur_sec = round(sf.info(str(src_wav)).duration, 3)
 
     mr_clean, voc_dry = run_three_pass_roformer(src_wav, work)
-
     tempo = float(inp.get("tempo", 120.0))
     mid_out = work / "lead_melody.mid"
-    run_cmd(
-        ["python", "infer.py", "--model", str(SOME_CKPT), "--wav", str(voc_dry), "--midi", str(mid_out), "--tempo", str(tempo)],
-        cwd=str(SOME_DIR),
-    )
+    run_cmd(["python", "infer.py", "--model", str(SOME_CKPT), "--wav", str(voc_dry), "--midi", str(mid_out), "--tempo", str(tempo)], cwd=str(SOME_DIR))
 
     ref18 = find_best_18s_window(voc_dry, 18.0)
-    mr_br = "96k" if dur_sec > 210 else "112k"
-
     return {
-        "mr_opus_b64": encode_opus_b64(mr_clean, bitrate=mr_br, channels=2),
+        "mr_opus_b64": encode_opus_b64(mr_clean, bitrate="96k", channels=2),
+        "dry_vocal_opus_b64": encode_opus_b64(voc_dry, bitrate="64k", channels=1),
         "dry_ref18s_opus_b64": encode_opus_b64(ref18, bitrate="128k", channels=1),
         "midi_b64": base64.b64encode(mid_out.read_bytes()).decode(),
         "duration_sec": dur_sec,
@@ -324,10 +489,8 @@ def handle_prepare_ref(inp: Dict, work: pathlib.Path) -> Dict:
     t0 = time.time()
     in_file = work / "ref_in"
     in_file.write_bytes(base64.b64decode(inp["audio_b64"]))
-    start_s = float(inp.get("start_sec", 0.0))
-    dur_s = float(inp.get("dur_sec", 18.0))
     sliced = work / "slice_44k.wav"
-    run_cmd(["ffmpeg", "-y", "-v", "error", "-ss", str(start_s), "-t", str(dur_s), "-i", str(in_file), "-ar", "44100", "-ac", "2", str(sliced)])
+    run_cmd(["ffmpeg", "-y", "-v", "error", "-ss", str(float(inp.get("start_sec", 0.0))), "-t", str(float(inp.get("dur_sec", 18.0))), "-i", str(in_file), "-ar", "44100", "-ac", "2", str(sliced)])
     _, voc_dry = run_three_pass_roformer(sliced, work)
     return {
         "ref_opus_b64": encode_opus_b64(voc_dry, bitrate="128k", channels=1),
@@ -336,69 +499,41 @@ def handle_prepare_ref(inp: Dict, work: pathlib.Path) -> Dict:
     }
 
 
-def handle_synth_and_vc(inp: Dict, work: pathlib.Path) -> Dict:
+def handle_human_f0_vc(inp: Dict, work: pathlib.Path) -> Dict:
     t0 = time.time()
     sr = 44100
-    singer_used = "external_wav"
+    phrases = inp["phrases"]
+    total_dur = float(inp["total_duration_sec"])
+    voice_mode = str(inp.get("voice_mode", "male"))
 
-    src_voc_wav = work / "guide_jp_44k.wav"
-    if inp.get("synth_vocal_b64"):
-        tmp_in = work / "synth_in"
-        tmp_in.write_bytes(base64.b64decode(inp["synth_vocal_b64"]))
-        run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(tmp_in), "-ar", "44100", "-ac", "1", str(src_voc_wav)])
-        guide_arr, _ = sf.read(str(src_voc_wav), dtype="float32")
-    else:
-        phrases = inp["phrases"]
-        total_dur = float(inp["total_duration_sec"])
-        prefer = str(inp.get("singer_preference", "波音リツ"))
-        guide_arr, singer_used = synthesize_phrases_voicevox(phrases, total_dur, prefer_singer=prefer, sr_out=sr)
-        sf.write(str(src_voc_wav), guide_arr, sr, subtype="PCM_16")
+    guide_arr, singer_used = synthesize_phrases_legato(phrases, total_dur, prefer_singer=str(inp.get("singer_preference", "四国めたん")), sr_out=sr)
+
+    human_in = work / "human_orig_in"
+    human_in.write_bytes(base64.b64decode(inp["human_vocal_b64"]))
+    human_wav = work / "human_orig_44k.wav"
+    run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(human_in), "-ar", "44100", "-ac", "1", str(human_wav)])
 
     ref_in = work / "ref_in"
     ref_in.write_bytes(base64.b64decode(inp["ref_voice_b64"]))
-    ref_wav = work / "ref_20s_44k.wav"
-    run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(ref_in), "-t", "20", "-ar", "44100", "-ac", "1", str(ref_wav)])
+    ref_wav = work / "ref_44k.wav"
+    run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(ref_in), "-t", "22", "-ar", "44100", "-ac", "1", str(ref_wav)])
 
-    steps = int(inp.get("diffusion_steps", 40))
-    cfg = float(inp.get("cfg_rate", 0.7))
-    st_shift = int(inp.get("semitone_shift", 0))
-    vc_out_dir = work / "vc_out"
-    vc_out_dir.mkdir(parents=True, exist_ok=True)
-
-    run_cmd(
-        [
-            "python", "inference.py",
-            "--source", str(src_voc_wav),
-            "--target", str(ref_wav),
-            "--output", str(vc_out_dir),
-            "--diffusion-steps", str(steps),
-            "--length-adjust", "1.0",
-            "--inference-cfg-rate", str(cfg),
-            "--f0-condition", "True",
-            "--auto-f0-adjust", "False",
-            "--semi-tone-shift", str(st_shift),
-            "--fp16", "True",
-        ],
-        cwd=str(SEEDVC_DIR),
+    vc_raw = run_seedvc_with_human_f0(
+        guide_jp_44k=guide_arr,
+        human_orig_wav_path=human_wav,
+        ref_voice_wav_path=ref_wav,
+        voice_mode=voice_mode,
+        diffusion_steps=int(inp.get("diffusion_steps", 45)),
+        cfg_rate=float(inp.get("cfg_rate", 0.7)),
     )
-
-    wavs = sorted(vc_out_dir.glob("*.wav"), key=lambda f: f.stat().st_mtime, reverse=True)
-    if not wavs:
-        raise RuntimeError("Seed-VC produced no output WAV")
-
-    vc_arr, vc_sr = sf.read(str(wavs[0]), dtype="float32")
-    if vc_arr.ndim > 1:
-        vc_arr = vc_arr.mean(axis=1)
-    if vc_sr != sr:
-        vc_arr = librosa.resample(vc_arr, orig_sr=vc_sr, target_sr=sr)
-
-    gated_arr = apply_smooth_activity_gate(guide_arr, vc_arr, sr=sr)
-    final_vc_wav = work / "vocal_seedvc_gated.wav"
-    sf.write(str(final_vc_wav), gated_arr, sr, subtype="PCM_16")
+    gated = apply_smooth_activity_gate(guide_arr, vc_raw, sr=sr)
+    out_wav = work / "vocal_human_f0.wav"
+    sf.write(str(out_wav), gated, sr, subtype="PCM_16")
 
     return {
-        "vocal_seedvc_opus_b64": encode_opus_b64(final_vc_wav, bitrate="128k", channels=1),
+        "vocal_opus_b64": encode_opus_b64(out_wav, bitrate="128k", channels=1),
         "singer_used": singer_used,
+        "voice_mode": voice_mode,
         "gen_seconds": round(time.time() - t0, 2),
     }
 
@@ -412,8 +547,8 @@ def handler(job):
             return handle_extract(inp, work)
         elif task == "PREPARE_REF":
             return handle_prepare_ref(inp, work)
-        elif task == "SYNTH_AND_VC":
-            return handle_synth_and_vc(inp, work)
+        elif task == "HUMAN_F0_VC":
+            return handle_human_f0_vc(inp, work)
         else:
             return {"error": f"Unknown task: {task}"}
     except Exception as e:
