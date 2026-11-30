@@ -20,13 +20,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy self-contained VOICEVOX Engine (includes Japanese singing teacher & frame_decode voices)
 COPY --from=vv /opt/voicevox_engine /opt/voicevox_engine
 
-# Install slim, conflict-free Python audio/ML packages while preserving CUDA 12.4 torch==2.6.0
+# Install complete, audited Python audio/ML packages while preserving CUDA 12.4 torch==2.6.0
 RUN pip install --no-cache-dir \
     torchaudio==2.6.0 \
     runpod requests numpy==1.26.4 scipy==1.13.1 soundfile==0.12.1 librosa==0.10.2 \
     "huggingface-hub>=0.28.1" transformers==4.46.3 accelerate \
     audio-separator onnxruntime \
-    mido click praat-parselmouth==0.4.3 tqdm \
+    mido click praat-parselmouth==0.4.3 tqdm lightning torchmetrics h5py \
+    matplotlib descript-audio-codec==1.0.0 \
     munch==4.0.0 einops==0.8.0 pydub==0.25.1 pyyaml python-dotenv \
     && python -c "import torch; print('Torch:', torch.__version__, 'CUDA:', torch.version.cuda); assert torch.version.cuda is not None"
 
@@ -118,7 +119,12 @@ WhisperModel.from_pretrained(w_name)
 AutoFeatureExtractor.from_pretrained(w_name)
 bv_name = cfg["model_params"]["vocoder"]["name"]
 bigvgan.BigVGAN.from_pretrained(bv_name, use_cuda_kernel=False)
-print("Baked all Seed-VC 44.1kHz Singing weights into /models/hf_cache")
+
+# Smoke-test full Seed-VC module import & model construction
+import argparse, inference
+args = argparse.Namespace(f0_condition=True, checkpoint=None, config=None, fp16=False)
+inference.load_models(args)
+print("Baked & smoke-tested all Seed-VC 44.1kHz Singing weights into /models/hf_cache")
 PY
 
 # 4. Build-time smoke test of VOICEVOX Song Engine (/singers + /sing_frame_audio_query + /frame_synthesis)
