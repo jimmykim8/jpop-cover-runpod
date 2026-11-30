@@ -14,7 +14,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SEEDVC_DIR=/app/seed-vc
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg rubberband-cli libsndfile1 flac git curl unzip gosu ca-certificates \
+    build-essential ffmpeg rubberband-cli libsndfile1 flac git curl unzip gosu ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy self-contained VOICEVOX Engine (includes Japanese singing teacher & frame_decode voices)
@@ -166,7 +166,7 @@ PY
 
 COPY handler.py /app/handler.py
 COPY start.sh /app/start.sh
-RUN chmod +x /app/start.sh
+RUN sed -i 's/\r$//' /app/start.sh && chmod +x /app/start.sh
 
 WORKDIR /app
 ENTRYPOINT []
