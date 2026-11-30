@@ -54,8 +54,8 @@ import json, math, pathlib, subprocess, urllib.request, wave, struct, zipfile
 u_init = pathlib.Path("/app/SOME/utils/__init__.py")
 u_init.write_text(u_init.read_text(encoding="utf-8").replace("from utils.training_utils import get_latest_checkpoint_path", ""), encoding="utf-8")
 c_util = pathlib.Path("/app/SOME/utils/config_utils.py")
-c_txt = c_util.read_text(encoding="utf-8").replace("import lightning.pytorch.utilities", "").replace("@lightning.pytorch.utilities.rank_zero_only", "")
-c_util.write_text(c_txt, encoding="utf-8")
+c_txt = "\n".join(l for l in c_util.read_text(encoding="utf-8").splitlines() if "lightning" not in l)
+c_util.write_text(c_txt + "\n", encoding="utf-8")
 
 wdir = pathlib.Path("/models/some")
 wdir.mkdir(parents=True, exist_ok=True)
