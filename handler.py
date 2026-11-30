@@ -491,6 +491,32 @@ def handle_prepare_ref(inp: Dict, work: pathlib.Path) -> Dict:
     in_file.write_bytes(base64.b64decode(inp["audio_b64"]))
     sliced = work / "slice_44k.wav"
     run_cmd(["ffmpeg", "-y", "-v", "error", "-ss", str(float(inp.get("start_sec", 0.0))), "-t", str(float(inp.get("dur_sec", 18.0))), "-i", str(in_file), "-ar", "44100", "-ac", "2", str(sliced)])
+    if bool(inp.get("keep_full_vocal", False)):
+        # 2-pass stereo full-vocal isolation (skips KARAOKE_MODEL so whispery/double-tracked lead vocals never drop out!)
+        sep = Separator(model_file_dir=ROFORMER_DIR, output_dir=str(work), output_format="WAV")
+        p1_in = work / "pass1.wav"
+        shutil.copy2(sliced, p1_in)
+        sep.load_model(model_filename=VOCAL_MODEL)
+        voc_raw, _ = pick_by_parenthesized_tag(sep.separate(str(p1_in)), work, "pass1", ("vocals", "vocal"))
+
+        p3_in = work / "pass3.wav"
+        shutil.copy2(voc_raw, p3_in)
+        sep.load_model(model_filename=DEREVERB_MODEL)
+        voc_dry, _ = pick_by_parenthesized_tag(sep.separate(str(p3_in)), work, "pass3", ("noreverb", "no reverb", "dry"))
+
+        # Blend 80% dereverbed + 20% natural vocal air so soft breathy verses keep studio warmth
+        y_raw, sr_v = sf.read(str(voc_raw), dtype="float32")
+        y_dry, _ = sf.read(str(voc_dry), dtype="float32")
+        n_min = min(len(y_raw), len(y_dry))
+        blended = 0.80 * y_dry[:n_min] + 0.20 * y_raw[:n_min]
+        out_voc = work / "voc_full_stereo.wav"
+        sf.write(str(out_voc), blended, sr_v, subtype="PCM_16")
+        return {
+            "ref_opus_b64": encode_opus_b64(out_voc, bitrate="128k", channels=2),
+            "seconds": round(n_min / float(sr_v), 2),
+            "gen_seconds": round(time.time() - t0, 2),
+        }
+
     _, voc_dry = run_three_pass_roformer(sliced, work)
     return {
         "ref_opus_b64": encode_opus_b64(voc_dry, bitrate="128k", channels=1),
