@@ -92,9 +92,9 @@ test_wav.unlink(); test_mid.unlink()
 print("SOME smoke test passed!")
 PY
 
-# 2. Bake 3 Studio Mel-Band RoFormer checkpoints (Vocals/MR, Karaoke Lead, DeReverb)
+# 2. Bake 3 Studio Mel-Band RoFormer checkpoints (with 5x retry against GitHub CDN 504s)
 RUN python - <<'PY'
-import os
+import os, time
 from audio_separator.separator import Separator
 os.makedirs("/models/roformer", exist_ok=True)
 sep = Separator(model_file_dir="/models/roformer")
@@ -103,8 +103,16 @@ for m in [
     "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
     "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
 ]:
-    print("Downloading RoFormer:", m)
-    sep.download_model_files(m)
+    for attempt in range(1, 6):
+        try:
+            print(f"Downloading RoFormer ({attempt}/5):", m, flush=True)
+            sep.download_model_files(m)
+            break
+        except Exception as e:
+            if attempt == 5:
+                raise
+            print("Retry after transient download error:", e, flush=True)
+            time.sleep(5 * attempt)
 print("Baked RoFormer files:", os.listdir("/models/roformer"))
 PY
 
