@@ -1,45 +1,19 @@
 # -*- coding: utf-8 -*-
 """
 RunPod Serverless Worker: J-Pop Cover Studio (2026-11-30)
-
-Supported tasks (`job["input"]["task"]`):
-  1. "EXTRACT":
-     - Input : {"task": "EXTRACT", "audio_b64": "...", "tempo": 128}
-     - Action: 3-pass Mel-Band RoFormer (Vocals/MR -> Karaoke Lead -> DeReverb Dry) + SOME Vocal-to-MIDI
-     - Output: {"mr_mp3_b64": ..., "dry_vocal_flac_b64": ..., "dry_ref18s_flac_b64": ..., "midi_b64": ..., "duration_sec": ...}
-
-  2. "PREPARE_REF":
-     - Input : {"task": "PREPARE_REF", "audio_b64": "...", "start_sec": 40.0, "dur_sec": 18.0}
-     - Action: Slices segment & runs 3-pass Mel-Band RoFormer to extract a dry solo vocal reference for Seed-VC
-     - Output: {"ref_flac_b64": ..., "seconds": ...}
-
-  3. "SYNTH_AND_VC":
-     - Input : {
-         "task": "SYNTH_AND_VC",
-         "phrases": [[{"start_sec": 12.2, "end_sec": 12.5, "pitch": 66, "lyric": "か"}, ...], ...],  # OR "synth_vocal_b64"
-         "total_duration_sec": 205.0,
-         "ref_voice_b64": "...",
-         "diffusion_steps": 40,
-         "cfg_rate": 0.7,
-         "singer_preference": "波音リツ"
-       }
-     - Action: Synthesizes native Japanese singing via VOICEVOX Song API (if `phrases` given) ->
-               converts timbre to realistic human singer via Seed-VC 44.1kHz F0-conditioned model ->
-               applies smooth silence gating on instrumental gaps so interludes are 100% noise-free.
-     - Output: {"vocal_seedvc_flac_b64": ..., "vocal_raw_vv_flac_b64": ..., "singer_used": ..., "gen_seconds": ...}
 """
 from __future__ import annotations
 
 import base64
 import io
-import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import librosa
 import numpy as np
@@ -55,7 +29,7 @@ ROFORMER_DIR = os.environ.get("ROFORMER_MODEL_DIR", "/models/roformer")
 SOME_DIR = pathlib.Path(os.environ.get("SOME_DIR", "/app/SOME"))
 SEEDVC_DIR = pathlib.Path(os.environ.get("SEEDVC_DIR", "/app/seed-vc"))
 VV_URL = "http://127.0.0.1:50021"
-VV_FPS = 93.75  # VOICEVOX Song standard frame rate
+VV_FPS = 93.75
 
 VOCAL_MODEL = "vocals_mel_band_roformer.ckpt"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
@@ -68,7 +42,6 @@ SOME_CKPT = SOME_CKPTS[0]
 
 print(f"[init] CUDA={torch.cuda.is_available()} | SOME={SOME_CKPT}", flush=True)
 
-# Map final kana character -> pure Katakana vowel for '+' melisma slurs & 'ー' long vowels
 VOWEL_TAIL_MAP = {
     **{c: "ア" for c in "あかさたなはまやらわがざだばぱゃぁアカサタナハマヤラワガザダバパャァ"},
     **{c: "イ" for c in "いきしちにひみりぎじぢびぴぃイキシチニヒミリギジヂビピィ"},
@@ -80,6 +53,12 @@ VOWEL_TAIL_MAP = {
 }
 
 
+def run_cmd(cmd: List[str], cwd: str | None = None) -> None:
+    res = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}\nSTDERR:\n{res.stderr[-2500:]}\nSTDOUT:\n{res.stdout[-1000:]}")
+
+
 def hira_to_kata(text: str) -> str:
     out = []
     for ch in text:
@@ -89,7 +68,6 @@ def hira_to_kata(text: str) -> str:
         else:
             out.append(ch)
     s = "".join(out)
-    # Normalize archaic/orthographic kana to OpenJTalk singing phoneme katakana
     return s.replace("ヲ", "オ").replace("ヂ", "ジ").replace("ヅ", "ズ")
 
 
@@ -98,8 +76,7 @@ def sanitize_vv_lyric(raw_lyric: str, prev_vowel: str) -> Tuple[str, str]:
     if s in ("+", "ー", "-", "〜", "~") or not s:
         return prev_vowel, prev_vowel
     kata = hira_to_kata(s)
-    last_ch = kata[-1]
-    next_vowel = VOWEL_TAIL_MAP.get(last_ch, prev_vowel)
+    next_vowel = VOWEL_TAIL_MAP.get(kata[-1], prev_vowel)
     return kata, next_vowel
 
 
@@ -109,14 +86,12 @@ def resolve_vv_singers(prefer_name: str = "波音リツ") -> Tuple[int, int, str
     dec_id = None
     chosen_label = ""
 
-    # Teacher ID (typically Namine Ritsu singing_teacher = 6000)
     for s in singers:
         for st in s.get("styles", []):
             if st.get("type") in ("singing_teacher", "sing"):
                 if prefer_name in s.get("name", "") or sing_id is None:
                     sing_id = st["id"]
 
-    # Frame decode ID (prefer prefer_name, otherwise first warm female frame_decode voice)
     preferred_order = [prefer_name, "四国めたん", "九州そら", "春日部つむぎ", "冥鳴ひまり"]
     for pref in preferred_order:
         for s in singers:
@@ -146,48 +121,58 @@ def resolve_vv_singers(prefer_name: str = "波音リツ") -> Tuple[int, int, str
     return sing_id, dec_id, chosen_label
 
 
-def pick_stem(files: List[str], base_dir: pathlib.Path, include_kw: str, exclude_kw: str = "") -> pathlib.Path:
-    for f in files:
-        p = pathlib.Path(f) if pathlib.Path(f).is_absolute() else (base_dir / f)
-        low = p.name.lower()
-        if include_kw in low and (not exclude_kw or exclude_kw not in low):
-            return p
-    raise FileNotFoundError(f"Stem '{include_kw}' not found in {files}")
+def pick_by_parenthesized_tag(files: List[str], base_dir: pathlib.Path, prefix: str, target_tags: Tuple[str, ...]) -> Tuple[pathlib.Path, pathlib.Path]:
+    paths = [pathlib.Path(f) if pathlib.Path(f).is_absolute() else (base_dir / f) for f in files]
+    matched = None
+    for p in paths:
+        m = re.match(rf"^{re.escape(prefix)}_\(([^)]+)\)_", p.name.lower())
+        tag = m.group(1).strip() if m else ""
+        if tag in target_tags:
+            matched = p
+            break
+    if matched is None:
+        raise FileNotFoundError(f"Expected stem tag {target_tags} for prefix '{prefix}' among {[p.name for p in paths]}")
+    others = [p for p in paths if p != matched]
+    other = others[0] if others else matched
+    return matched, other
 
 
 def run_three_pass_roformer(src_wav: pathlib.Path, work: pathlib.Path) -> Tuple[pathlib.Path, pathlib.Path]:
     sep = Separator(model_file_dir=ROFORMER_DIR, output_dir=str(work), output_format="WAV")
 
+    p1_in = work / "pass1.wav"
+    shutil.copy2(src_wav, p1_in)
     sep.load_model(model_filename=VOCAL_MODEL)
-    o1 = sep.separate(str(src_wav))
-    voc_raw = pick_stem(o1, work, "vocal", "instrumental")
-    mr_clean = pick_stem(o1, work, "instrumental")
+    o1 = sep.separate(str(p1_in))
+    voc_raw, mr_clean = pick_by_parenthesized_tag(o1, work, "pass1", ("vocals", "vocal"))
 
+    p2_in = work / "pass2.wav"
+    shutil.copy2(voc_raw, p2_in)
     sep.load_model(model_filename=KARAOKE_MODEL)
-    o2 = sep.separate(str(voc_raw))
-    voc_lead = pick_stem(o2, work, "vocal", "instrumental")
+    o2 = sep.separate(str(p2_in))
+    voc_lead, _ = pick_by_parenthesized_tag(o2, work, "pass2", ("vocals", "vocal"))
 
+    p3_in = work / "pass3.wav"
+    shutil.copy2(voc_lead, p3_in)
     sep.load_model(model_filename=DEREVERB_MODEL)
-    o3 = sep.separate(str(voc_lead))
-    voc_dry = pick_stem(o3, work, "noreverb") if any("noreverb" in f.lower() for f in o3) else pick_stem(o3, work, "dry")
+    o3 = sep.separate(str(p3_in))
+    voc_dry, _ = pick_by_parenthesized_tag(o3, work, "pass3", ("noreverb", "no reverb", "dry"))
+
     return mr_clean, voc_dry
 
 
-def encode_flac_b64(wav_path: pathlib.Path, sr: int = 44100, mono: bool = True) -> str:
-    out_flac = wav_path.with_suffix(".flac")
-    ac = "1" if mono else "2"
-    subprocess.check_call(
-        ["ffmpeg", "-y", "-v", "error", "-i", str(wav_path), "-ar", str(sr), "-ac", ac, "-sample_fmt", "s16", "-compression_level", "8", str(out_flac)]
+def encode_opus_b64(wav_path: pathlib.Path, bitrate: str = "112k", channels: int = 2) -> str:
+    """Encodes 48kHz Opus (.ogg) for studio-transparent quality under RunPod MCP's ~4 MB transport limit."""
+    out_ogg = wav_path.with_suffix(".ogg")
+    run_cmd(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(wav_path),
+            "-ar", "48000", "-ac", str(channels),
+            "-c:a", "libopus", "-b:a", bitrate, "-vbr", "on",
+            str(out_ogg),
+        ]
     )
-    return base64.b64encode(out_flac.read_bytes()).decode()
-
-
-def encode_mp3_b64(wav_path: pathlib.Path, bitrate: str = "320k") -> str:
-    out_mp3 = wav_path.with_suffix(".mp3")
-    subprocess.check_call(
-        ["ffmpeg", "-y", "-v", "error", "-i", str(wav_path), "-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-b:a", bitrate, str(out_mp3)]
-    )
-    return base64.b64encode(out_mp3.read_bytes()).decode()
+    return base64.b64encode(out_ogg.read_bytes()).decode()
 
 
 def find_best_18s_window(voc_dry_path: pathlib.Path, win_sec: float = 18.0) -> pathlib.Path:
@@ -195,17 +180,16 @@ def find_best_18s_window(voc_dry_path: pathlib.Path, win_sec: float = 18.0) -> p
     if y.ndim > 1:
         y = y.mean(axis=1)
     win = int(win_sec * sr)
+    out = voc_dry_path.with_name("ref18s.wav")
     if len(y) <= win:
-        out = voc_dry_path.with_name("ref18s.wav")
         sf.write(str(out), y, sr)
         return out
-    hop = sr  # 1s step
+    hop = sr
     best_i, best_rms = 0, -1.0
     for i in range(0, len(y) - win, hop):
         rms = float(np.sqrt(np.mean(y[i : i + win] ** 2)))
         if rms > best_rms:
             best_rms, best_i = rms, i
-    out = voc_dry_path.with_name("ref18s.wav")
     sf.write(str(out), y[best_i : best_i + win], sr)
     return out
 
@@ -240,7 +224,6 @@ def synthesize_phrases_voicevox(
             if idx + 1 < len(p_notes):
                 ne = min(ne, float(p_notes[idx + 1]["start_sec"]))
 
-            # Insert breath rest if gap > 120ms inside phrase
             gap = ns - cur_t
             if gap >= 0.12:
                 gap_frames = max(4, int(round(gap * VV_FPS)))
@@ -272,10 +255,8 @@ def synthesize_phrases_voicevox(
         if seg_sr != sr_out:
             seg_wav = librosa.resample(seg_wav, orig_sr=seg_sr, target_sr=sr_out)
 
-        # Strip the 15-frame leading rest so note onset lands at exact phrase_t0
         trim_idx = int(round(lead_rest_sec * sr_out))
         seg_trimmed = seg_wav[trim_idx:] if len(seg_wav) > trim_idx else seg_wav
-        # Apply gentle 15ms fade-in/out to prevent clicks
         fade = min(int(0.015 * sr_out), len(seg_trimmed) // 4)
         if fade > 4:
             seg_trimmed[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
@@ -293,19 +274,16 @@ def synthesize_phrases_voicevox(
 
 
 def apply_smooth_activity_gate(clean_guide: np.ndarray, vc_audio: np.ndarray, sr: int = 44100) -> np.ndarray:
-    """Silences multi-second instrumental interludes so diffusion vocoders leave 0.0 hiss during rests."""
     n = min(len(clean_guide), len(vc_audio))
     out = np.zeros(len(clean_guide), dtype=np.float32)
-    hop = int(0.02 * sr)  # 20ms frames
+    hop = int(0.02 * sr)
     n_frames = n // hop
     if n_frames < 4:
         out[:n] = vc_audio[:n]
         return out
     rms = np.array([np.sqrt(np.mean(clean_guide[i * hop : (i + 1) * hop] ** 2)) for i in range(n_frames)])
     active = rms > 0.0025
-    # Dilate active mask by +/- 10 frames (+/- 200ms) so breaths & natural tails stay untouched
     dilated = scipy.ndimage.binary_dilation(active, iterations=10).astype(np.float32)
-    # Smooth with 6-frame (~120ms) Gaussian window for click-free transitions
     smooth_frames = scipy.ndimage.gaussian_filter1d(dilated, sigma=2.5)
     sample_env = np.interp(np.arange(n), np.arange(n_frames) * hop + hop // 2, smooth_frames).astype(np.float32)
     out[:n] = vc_audio[:n] * sample_env
@@ -314,31 +292,28 @@ def apply_smooth_activity_gate(clean_guide: np.ndarray, vc_audio: np.ndarray, sr
 
 def handle_extract(inp: Dict, work: pathlib.Path) -> Dict:
     t0 = time.time()
-    raw_bytes = base64.b64decode(inp["audio_b64"])
     in_file = work / "input_audio"
-    in_file.write_bytes(raw_bytes)
+    in_file.write_bytes(base64.b64decode(inp["audio_b64"]))
 
     src_wav = work / "src_44k.wav"
-    subprocess.check_call(["ffmpeg", "-y", "-v", "error", "-i", str(in_file), "-ar", "44100", "-ac", "2", str(src_wav)])
-    info = sf.info(str(src_wav))
-    dur_sec = round(info.duration, 3)
+    run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(in_file), "-ar", "44100", "-ac", "2", str(src_wav)])
+    dur_sec = round(sf.info(str(src_wav)).duration, 3)
 
     mr_clean, voc_dry = run_three_pass_roformer(src_wav, work)
 
     tempo = float(inp.get("tempo", 120.0))
     mid_out = work / "lead_melody.mid"
-    subprocess.check_call(
+    run_cmd(
         ["python", "infer.py", "--model", str(SOME_CKPT), "--wav", str(voc_dry), "--midi", str(mid_out), "--tempo", str(tempo)],
         cwd=str(SOME_DIR),
     )
 
     ref18 = find_best_18s_window(voc_dry, 18.0)
-    mr_bitrate = "320k" if dur_sec <= 250 else "256k"
+    mr_br = "96k" if dur_sec > 210 else "112k"
 
     return {
-        "mr_mp3_b64": encode_mp3_b64(mr_clean, bitrate=mr_bitrate),
-        "dry_vocal_flac_b64": encode_flac_b64(voc_dry, sr=44100, mono=True),
-        "dry_ref18s_flac_b64": encode_flac_b64(ref18, sr=44100, mono=True),
+        "mr_opus_b64": encode_opus_b64(mr_clean, bitrate=mr_br, channels=2),
+        "dry_ref18s_opus_b64": encode_opus_b64(ref18, bitrate="128k", channels=1),
         "midi_b64": base64.b64encode(mid_out.read_bytes()).decode(),
         "duration_sec": dur_sec,
         "gen_seconds": round(time.time() - t0, 2),
@@ -352,14 +327,11 @@ def handle_prepare_ref(inp: Dict, work: pathlib.Path) -> Dict:
     start_s = float(inp.get("start_sec", 0.0))
     dur_s = float(inp.get("dur_sec", 18.0))
     sliced = work / "slice_44k.wav"
-    subprocess.check_call(
-        ["ffmpeg", "-y", "-v", "error", "-ss", str(start_s), "-t", str(dur_s), "-i", str(in_file), "-ar", "44100", "-ac", "2", str(sliced)]
-    )
+    run_cmd(["ffmpeg", "-y", "-v", "error", "-ss", str(start_s), "-t", str(dur_s), "-i", str(in_file), "-ar", "44100", "-ac", "2", str(sliced)])
     _, voc_dry = run_three_pass_roformer(sliced, work)
-    info = sf.info(str(voc_dry))
     return {
-        "ref_flac_b64": encode_flac_b64(voc_dry, sr=44100, mono=True),
-        "seconds": round(info.duration, 2),
+        "ref_opus_b64": encode_opus_b64(voc_dry, bitrate="128k", channels=1),
+        "seconds": round(sf.info(str(voc_dry)).duration, 2),
         "gen_seconds": round(time.time() - t0, 2),
     }
 
@@ -373,7 +345,7 @@ def handle_synth_and_vc(inp: Dict, work: pathlib.Path) -> Dict:
     if inp.get("synth_vocal_b64"):
         tmp_in = work / "synth_in"
         tmp_in.write_bytes(base64.b64decode(inp["synth_vocal_b64"]))
-        subprocess.check_call(["ffmpeg", "-y", "-v", "error", "-i", str(tmp_in), "-ar", "44100", "-ac", "1", str(src_voc_wav)])
+        run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(tmp_in), "-ar", "44100", "-ac", "1", str(src_voc_wav)])
         guide_arr, _ = sf.read(str(src_voc_wav), dtype="float32")
     else:
         phrases = inp["phrases"]
@@ -385,7 +357,7 @@ def handle_synth_and_vc(inp: Dict, work: pathlib.Path) -> Dict:
     ref_in = work / "ref_in"
     ref_in.write_bytes(base64.b64decode(inp["ref_voice_b64"]))
     ref_wav = work / "ref_20s_44k.wav"
-    subprocess.check_call(["ffmpeg", "-y", "-v", "error", "-i", str(ref_in), "-t", "20", "-ar", "44100", "-ac", "1", str(ref_wav)])
+    run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(ref_in), "-t", "20", "-ar", "44100", "-ac", "1", str(ref_wav)])
 
     steps = int(inp.get("diffusion_steps", 40))
     cfg = float(inp.get("cfg_rate", 0.7))
@@ -393,30 +365,19 @@ def handle_synth_and_vc(inp: Dict, work: pathlib.Path) -> Dict:
     vc_out_dir = work / "vc_out"
     vc_out_dir.mkdir(parents=True, exist_ok=True)
 
-    subprocess.check_call(
+    run_cmd(
         [
-            "python",
-            "inference.py",
-            "--source",
-            str(src_voc_wav),
-            "--target",
-            str(ref_wav),
-            "--output",
-            str(vc_out_dir),
-            "--diffusion-steps",
-            str(steps),
-            "--length-adjust",
-            "1.0",
-            "--inference-cfg-rate",
-            str(cfg),
-            "--f0-condition",
-            "True",
-            "--auto-f0-adjust",
-            "False",
-            "--semi-tone-shift",
-            str(st_shift),
-            "--fp16",
-            "True",
+            "python", "inference.py",
+            "--source", str(src_voc_wav),
+            "--target", str(ref_wav),
+            "--output", str(vc_out_dir),
+            "--diffusion-steps", str(steps),
+            "--length-adjust", "1.0",
+            "--inference-cfg-rate", str(cfg),
+            "--f0-condition", "True",
+            "--auto-f0-adjust", "False",
+            "--semi-tone-shift", str(st_shift),
+            "--fp16", "True",
         ],
         cwd=str(SEEDVC_DIR),
     )
@@ -436,8 +397,7 @@ def handle_synth_and_vc(inp: Dict, work: pathlib.Path) -> Dict:
     sf.write(str(final_vc_wav), gated_arr, sr, subtype="PCM_16")
 
     return {
-        "vocal_seedvc_flac_b64": encode_flac_b64(final_vc_wav, sr=44100, mono=True),
-        "vocal_raw_vv_flac_b64": encode_flac_b64(src_voc_wav, sr=44100, mono=True),
+        "vocal_seedvc_opus_b64": encode_opus_b64(final_vc_wav, bitrate="128k", channels=1),
         "singer_used": singer_used,
         "gen_seconds": round(time.time() - t0, 2),
     }
