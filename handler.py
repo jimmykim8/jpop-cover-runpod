@@ -194,15 +194,15 @@ def synthesize_phrases_legato(
     total_duration_sec: float,
     prefer_singer: str = "四国めたん",
     sr_out: int = 44100,
+    min_guide_pitch: int = 59,
     max_guide_pitch: int = 74,
     vv_median_size: int = 7,
 ) -> Tuple[np.ndarray, str]:
     """
-    Legato, consonant-preserving Japanese phonetic guide synthesis:
-      1. NEVER slices off the 15-frame pre-note consonant region — places `seg_wav[0]` at `phrase_t0 - lead_rest_sec`
-         so initial consonants (k, s, t, h) articulate naturally right before the vowel beat!
-      2. Connects intra-line notes seamlessly (`gap < 0.35s` bridged legato) so lines flow in one breath.
-      3. Clamps guide pitch into comfortable `MIDI 60..72` register for crisp Whisper phonetic encoding (`S_alt`).
+    Legato, consonant-preserving, zero-drift Japanese phonetic guide synthesis:
+      1. NEVER slices off the pre-note consonant region — places `seg_wav[0]` at `phrase_t0 - lead_rest_sec`.
+      2. Bridges micro-gaps `< 0.14s` legato while inserting exact rest frames for real breaths `>= 0.14s`
+         and tracking cumulative `cur_t` so long/fast phrases have 0.000s timing drift!
     """
     sing_id, dec_id, label = resolve_vv_singers(prefer_singer)
     total_samples = int(round((total_duration_sec + 2.0) * sr_out))
@@ -219,6 +219,7 @@ def synthesize_phrases_legato(
         phrase_t0 = float(p_notes[0]["start_sec"])
 
         vv_notes = [{"key": None, "frame_length": lead_rest_frames, "lyric": ""}]
+        cur_t = phrase_t0
         prev_vowel = "ア"
 
         for idx, n in enumerate(p_notes):
@@ -226,24 +227,29 @@ def synthesize_phrases_legato(
             ne = float(n["end_sec"])
             if idx + 1 < len(p_notes):
                 next_s = float(p_notes[idx + 1]["start_sec"])
-                # Connect legato across tiny gaps < 0.35s so phrases never chop!
-                if 0.0 <= (next_s - ne) < 0.35:
+                if 0.0 <= (next_s - ne) < 0.14:
                     ne = next_s
                 else:
                     ne = min(ne, next_s)
 
-            dur = max(0.095, ne - ns)
-            frames = max(9, int(round(dur * VV_FPS)))
+            gap = ns - cur_t
+            if gap >= 0.14:
+                gap_frames = max(4, int(round(gap * VV_FPS)))
+                vv_notes.append({"key": None, "frame_length": gap_frames, "lyric": ""})
+                cur_t += gap_frames / VV_FPS
+
+            target_end = max(cur_t + 0.065, ne)
+            frames = max(6, int(round((target_end - cur_t) * VV_FPS)))
             kata_lyric, prev_vowel = sanitize_vv_lyric(str(n["lyric"]), prev_vowel)
 
-            # Keep guide pitch in smooth register up to max_guide_pitch (e.g. 80 for 3-stage high note!)
             guide_pitch = int(n["pitch"])
-            while guide_pitch < 59:
+            while guide_pitch < min_guide_pitch:
                 guide_pitch += 12
             while guide_pitch > max_guide_pitch:
                 guide_pitch -= 12
 
             vv_notes.append({"key": guide_pitch, "frame_length": frames, "lyric": kata_lyric})
+            cur_t += frames / VV_FPS
 
         vv_notes.append({"key": None, "frame_length": tail_rest_frames, "lyric": ""})
 
@@ -539,6 +545,7 @@ def handle_human_f0_vc(inp: Dict, work: pathlib.Path) -> Dict:
         total_dur,
         prefer_singer=str(inp.get("singer_preference", "四国めたん")),
         sr_out=sr,
+        min_guide_pitch=int(inp.get("min_guide_pitch", 59)),
         max_guide_pitch=int(inp.get("max_guide_pitch", 74)),
         vv_median_size=int(inp.get("vv_median_size", 7)),
     )
