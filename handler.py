@@ -194,6 +194,8 @@ def synthesize_phrases_legato(
     total_duration_sec: float,
     prefer_singer: str = "四国めたん",
     sr_out: int = 44100,
+    max_guide_pitch: int = 74,
+    vv_median_size: int = 7,
 ) -> Tuple[np.ndarray, str]:
     """
     Legato, consonant-preserving Japanese phonetic guide synthesis:
@@ -234,11 +236,11 @@ def synthesize_phrases_legato(
             frames = max(9, int(round(dur * VV_FPS)))
             kata_lyric, prev_vowel = sanitize_vv_lyric(str(n["lyric"]), prev_vowel)
 
-            # Keep guide pitch in smooth mid-female sweet spot (60..73) so consonants & vowels are crystal clear
+            # Keep guide pitch in smooth register up to max_guide_pitch (e.g. 80 for 3-stage high note!)
             guide_pitch = int(n["pitch"])
             while guide_pitch < 59:
                 guide_pitch += 12
-            while guide_pitch > 74:
+            while guide_pitch > max_guide_pitch:
                 guide_pitch -= 12
 
             vv_notes.append({"key": guide_pitch, "frame_length": frames, "lyric": kata_lyric})
@@ -249,12 +251,12 @@ def synthesize_phrases_legato(
         if q.status_code != 200:
             raise RuntimeError(f"VOICEVOX query error ({q.status_code}): {q.text[:400]}")
         aq = q.json()
-        # Flatten mechanical VOICEVOX vibrato because real human F0 curve will be injected in Seed-VC!
-        if "f0" in aq and len(aq["f0"]) > 5:
+        # Optional smoothing (size<=1 keeps 100% raw VOICEVOX singing glides & vibrato; size=7 matches Ep 2/3)
+        if vv_median_size > 1 and "f0" in aq and len(aq["f0"]) > vv_median_size:
             f0_arr = np.array(aq["f0"], dtype=np.float32)
             voiced = f0_arr > 1.0
             if np.any(voiced):
-                smoothed = scipy.ndimage.median_filter(f0_arr, size=7)
+                smoothed = scipy.ndimage.median_filter(f0_arr, size=vv_median_size)
                 f0_arr[voiced] = smoothed[voiced]
                 aq["f0"] = f0_arr.tolist()
         aq["outputSamplingRate"] = sr_out
@@ -532,7 +534,14 @@ def handle_human_f0_vc(inp: Dict, work: pathlib.Path) -> Dict:
     total_dur = float(inp["total_duration_sec"])
     voice_mode = str(inp.get("voice_mode", "male"))
 
-    guide_arr, singer_used = synthesize_phrases_legato(phrases, total_dur, prefer_singer=str(inp.get("singer_preference", "四国めたん")), sr_out=sr)
+    guide_arr, singer_used = synthesize_phrases_legato(
+        phrases,
+        total_dur,
+        prefer_singer=str(inp.get("singer_preference", "四国めたん")),
+        sr_out=sr,
+        max_guide_pitch=int(inp.get("max_guide_pitch", 74)),
+        vv_median_size=int(inp.get("vv_median_size", 7)),
+    )
 
     human_in = work / "human_orig_in"
     human_in.write_bytes(base64.b64decode(inp["human_vocal_b64"]))
